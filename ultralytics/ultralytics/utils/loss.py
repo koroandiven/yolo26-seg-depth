@@ -1810,10 +1810,26 @@ class DepthSegmentationLoss(v8SegmentationLoss):
         )
         self._loss_names = ["box", "seg", "cls", "dfl", "semseg", "depth", "sym"]
         self.updates = 0  # for resume compatibility with end2end training
+        # one2many/one2one loss weighting on the upstream E2ELoss schedule:
+        # one2many decays 0.8 -> 0.1 while one2one grows 0.2 -> 0.9. A fixed weight of
+        # 1.0 for the one2one term collapses the branch that inference actually uses
+        # (confidence drops below the validation threshold -> mAP collapses).
+        self.total = 1.0
+        self.o2m = 0.8
+        self.o2o = self.total - self.o2m
+        self.o2m_copy = self.o2m
+        self.final_o2m = 0.1
 
     def update(self) -> None:
-        """No-op update for resume compatibility (end2end expects this method)."""
+        """Update the one2many/one2one loss weights (upstream E2ELoss schedule)."""
         self.updates += 1
+        self.o2m = self.decay(self.updates)
+        self.o2o = max(self.total - self.o2m, 0)
+
+    def decay(self, x: float) -> float:
+        """Decay the one2many weight from ``o2m_copy`` to ``final_o2m`` over the epochs."""
+        epochs = int(getattr(self.hyp, "epochs", 1) or 1)
+        return max(1 - x / max(epochs - 1, 1), 0) * (self.o2m_copy - self.final_o2m) + self.final_o2m
 
     def loss(self, preds, batch):
         """Compute segmentation + depth joint loss.
@@ -1835,12 +1851,13 @@ class DepthSegmentationLoss(v8SegmentationLoss):
         loss_items = None
         if not self.freeze_seg:
             seg_loss, loss_items = super().loss(seg_preds, batch)
-            seg_loss_val = seg_loss.sum()
+            seg_loss_val = seg_loss.sum() * self.o2m
             # Also train the one2one branch: for end2end heads this is the branch used at
-            # inference, and it is otherwise never touched by the loss above.
+            # inference, and it is otherwise never touched by the loss above. The weight
+            # follows the upstream E2ELoss schedule (o2o grows 0.2 -> 0.9).
             if self.one2one_seg_loss is not None and isinstance(preds, dict) and "one2one" in preds:
                 o2o_loss, _ = self.one2one_seg_loss.loss(preds["one2one"], batch)
-                seg_loss_val = seg_loss_val + o2o_loss.sum()
+                seg_loss_val = seg_loss_val + o2o_loss.sum() * self.o2o
 
         # Depth loss uses original preds (which has depth key)
         device = batch["img"].device

@@ -292,23 +292,33 @@ class DepthSegmentTrainer(SegmentationTrainer):
         import torch.nn as nn
 
         seg_head = model.model[-1] if hasattr(model, "model") else None
+        # The seg head is frozen only when the seg branch itself is frozen (Phase 2:
+        # train depth only). The training script unfreezes the seg head on every batch
+        # for Phase 1, so freezing it unconditionally here made the optimizer state and
+        # the BN mode disagree with the effective freeze policy.
+        freeze_seg_head = bool(getattr(self, "freeze_seg", False))
         if seg_head is not None:
-            # Freeze seg detection/segmentation BN running stats to preserve COCO pretraining,
-            # but allow depth-branch BN stats to update to the target domain (NYU/KITTI).
             for n, m in seg_head.named_modules():
                 if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d, nn.SyncBatchNorm)):
                     if "depth" in n or "task_attention.depth_branch" in n:
                         m.train()  # allow depth BN running stats to adapt to new domain
+                    elif freeze_seg_head:
+                        m.eval()  # freeze seg BN running stats to preserve COCO pretraining
                     else:
-                        m.eval()   # freeze seg BN running stats
+                        m.train()  # Phase 1: seg BN adapts together with the seg head
             # Only freeze seg detection/segmentation params (NOT depth components).
             # Keep task_attention.seg_branch frozen to preserve the COCO seg path.
             for n, p in seg_head.named_parameters():
                 if "depth" in n or "task_attention.depth_branch" in n:
                     p.requires_grad = True  # depth components always trainable
-                else:
+                elif freeze_seg_head:
                     p.requires_grad = False  # cv2/cv3/cv4/cv5/proto/dfl frozen
-        LOGGER.info("Frozen seg head detection params, depth BN adaptive, depth components trainable")
+                else:
+                    p.requires_grad = True  # Phase 1: train the segmentation head
+        LOGGER.info(
+            f"Frozen seg head detection params: {freeze_seg_head} (freeze_seg), "
+            f"depth BN adaptive, depth components trainable"
+        )
         optimizer = super().build_optimizer(model, name, lr, momentum, decay, iterations)
         bb_scale = float(getattr(self, "backbone_lr_scale", 1.0) or 1.0)
         if bb_scale != 1.0:
@@ -336,7 +346,7 @@ class DepthSegmentTrainer(SegmentationTrainer):
         import torch.nn as nn
 
         seg_head = self.model.model[-1] if hasattr(self.model, "model") else None
-        if seg_head is not None:
+        if seg_head is not None and bool(getattr(self, "freeze_seg", False)):
             for n, m in seg_head.named_modules():
                 if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d, nn.SyncBatchNorm)):
                     if "depth" not in n and "task_attention.depth_branch" not in n:
